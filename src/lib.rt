@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-multipart`: Sans-I/O RFC 7578 `multipart/form-data` parser & writer
+//! plus magic-byte MIME content-type sniffer.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultipartError {
+    NotMultipartContentType,
+    MissingBoundary,
+    InvalidBoundary,
+    MissingClosingBoundary,
+    MalformedPartHeaders,
+    InvalidUtf8Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub data: Vec<u8>,
+}
+
+impl MultipartPart {
+    pub fn text(&self) -> Result<&str, MultipartError> {
+        core::str::from_utf8(&self.data).map_err(|_| MultipartError::InvalidUtf8Field)
+    }
+
+    pub fn effective_content_type(&self) -> &str {
+        match &self.content_type {
+            Some(ct) => ct.as_str(),
+            None => sniff_mime_type(&self.data),
+        }
+    }
+}
+
+/// Validates an RFC 2046 multipart boundary string (`1..=70` visible ASCII chars, no CR/LF).
+pub fn validate_boundary(boundary: &str) -> Result<(), MultipartError> {
+    let b = boundary.as_bytes();
+    if b.is_empty() || b.len() > 70 || b.last() == Some(&b' ') {
+        return Err(MultipartError::InvalidBoundary);
+    }
+    for &ch in b {
+        if ch < 0x20 || ch > 0x7E || ch == b'"' || ch == b'\\' {
+            return Err(MultipartError::InvalidBoundary);
+        }
+    }
+    Ok(())
+}
+
+/// Extracts the `boundary` parameter from a `Content-Type: multipart/...; boundary=...` header.
+pub fn extract_boundary(content_type: &str) -> Result<String, MultipartError> {
+    let mut segments = content_type.split(';');
+    let media = segments
+        .next()
+        .ok_or(MultipartError::NotMultipartContentType)?
+        .trim();
+    if !media.to_ascii_lowercase().starts_with("multipart/") {
+        return Err(MultipartError::NotMultipartContentType);
+    }
+
+    for param in segments {
+        let trimmed = param.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            let mut val = v.trim();
+            if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                val = &val[1..val.len() - 1];
+            }
+            validate_boundary(val)?;
+            return Ok(String::from(val));
+        }
+    }
+    Err(MultipartError::MissingBoundary)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parses an RFC 7578 `multipart/form-data` payload given its `boundary`.
+pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, MultipartError> {
+    validate_boundary(boundary)?;
+
+    let mut dash_boundary = Vec::with_capacity(2 + boundary.len());
+    dash_boundary.extend_from_slice(b"--");
+    dash_boundary.extend_from_slice(boundary.as_bytes());
+
+    let first_pos = find_subslice(body, &dash_boundary).ok_or(MultipartError::MissingClosingBoundary)?;
+    // Preamble before first `--boundary` is ignored per RFC 2046 §5.1.1.
+    let mut cursor = first_pos + dash_boundary.len();
+
+    let mut parts = Vec::new();
+    let mut delim_with_crlf = Vec::with_capacity(4 + boundary.len());
+    delim_with_crlf.extend_from_slice(b"\r\n--");
+    delim_with_crlf.extend_from_slice(boundary.as_bytes());
+
+    loop {
+        // Check for closing `--` immediately after `--boundary`
+        if body.len() >= cursor + 2 && &body[cursor..cursor + 2] == b"--" {
+            return Ok(parts);
+        }
+
+        // Skip transport padding spaces/tabs + mandatory `\r\n` (or `\n`)
+        while cursor < body.len() && (body[cursor] == b' ' || body[cursor] == b'\t') {
+            cursor += 1;
+        }
+        if body.len() >= cursor + 2 && &body[cursor..cursor + 2] == b"\r\n" {
+            cursor += 2;
+        } else if cursor < body.len() && body[cursor] == b'\n' {
+            cursor += 1;
+        } else {
+            return Err(MultipartError::MalformedPartHeaders);
+        }
+
+        // Find end of part headers (`\r\n\r\n`)
+        let rest = &body[cursor..];
+        let (hdr_bytes, data_offset) = if let Some(h_end) = find_subslice(rest, b"\r\n\r\n") {
+            (&rest[..h_end], cursor + h_end + 4)
+        } else if rest.starts_with(b"\r\n") {
+            (&[][..], cursor + 2)
+        } else {
+            return Err(MultipartError::MalformedPartHeaders);
+        };
+
+        let part_headers = parse_part_headers(hdr_bytes)?;
+        let mut name = None;
+        let mut filename = None;
+        let mut content_type = None;
+
+        for (hk, hv) in &part_headers {
+            if hk.eq_ignore_ascii_case("content-disposition") {
+                let (n, f) = parse_content_disposition(hv);
+                name = n;
+                filename = f;
+            } else if hk.eq_ignore_ascii_case("content-type") {
+                content_type = Some(hv.clone());
+            }
+        }
+
+        // Locate next `\r\n--boundary`
+        let after_headers = &body[data_offset..];
+        let rel_next = find_subslice(after_headers, &delim_with_crlf)
+            .ok_or(MultipartError::MissingClosingBoundary)?;
+        let part_data = after_headers[..rel_next].to_vec();
+
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type,
+            headers: part_headers,
+            data: part_data,
+        });
+
+        cursor = data_offset + rel_next + delim_with_crlf.len();
+    }
+}
+
+fn parse_part_headers(hdr_bytes: &[u8]) -> Result<Vec<(String, String)>, MultipartError> {
+    if hdr_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let s = core::str::from_utf8(hdr_bytes).map_err(|_| MultipartError::MalformedPartHeaders)?;
+    let mut out = Vec::new();
+    for raw_line in s.split("\r\n") {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let (k, v) = raw_line
+            .split_once(':')
+            .ok_or(MultipartError::MalformedPartHeaders)?;
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(MultipartError::MalformedPartHeaders);
+        }
+        out.push((String::from(key), String::from(v.trim())));
+    }
+    Ok(out)
+}
+
+fn parse_content_disposition(val: &str) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut filename = None;
+
+    // Split on `;` outside double quotes
+    let mut segs = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in val.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            segs.push(&val[start..idx]);
+            start = idx + 1;
+        }
+    }
+    segs.push(&val[start..]);
+
+    for seg in segs.into_iter().skip(1) {
+        let Some((k, raw_v)) = seg.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let unquoted = unquote_header_param(raw_v.trim());
+        if key.eq_ignore_ascii_case("name") {
+            name = Some(unquoted);
+        } else if key.eq_ignore_ascii_case("filename") {
+            // Strip directory components (`/` or `\`) per RFC 7578 §4.2 security guidance
+            let basename = unquoted
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(unquoted.as_str());
+            filename = Some(String::from(basename));
+        }
+    }
+
+    (name, filename)
+}
+
+fn unquote_header_param(v: &str) -> String {
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next_c) = chars.next() {
+                    out.push(next_c);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        String::from(v)
+    }
+}
+
+fn sanitize_quoted_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '\0' => {}
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MultipartWriter
+// ---------------------------------------------------------------------------
+
+pub struct MultipartWriter {
+    boundary: String,
+    buf: Vec<u8>,
+}
+
+impl MultipartWriter {
+    pub fn new(boundary: &str) -> Result<MultipartWriter, MultipartError> {
+        validate_boundary(boundary)?;
+        Ok(MultipartWriter {
+            boundary: String::from(boundary),
+            buf: Vec::new(),
+        })
+    }
+
+    pub fn boundary(&self) -> &str {
+        &self.boundary
+    }
+
+    pub fn content_type_header(&self) -> String {
+        format!("multipart/form-data; boundary={}", self.boundary)
+    }
+
+    pub fn add_text_field(&mut self, name: &str, value: &str) {
+        self.buf.extend_from_slice(b"--");
+        self.buf.extend_from_slice(self.boundary.as_bytes());
+        self.buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        self.buf
+            .extend_from_slice(sanitize_quoted_param(name).as_bytes());
+        self.buf.extend_from_slice(b"\"\r\n\r\n");
+        self.buf.extend_from_slice(value.as_bytes());
+        self.buf.extend_from_slice(b"\r\n");
+    }
+
+    pub fn add_file_part(
+        &mut self,
+        name: &str,
+        filename: &str,
+        content_type: Option<&str>,
+        data: &[u8],
+    ) {
+        let ct = content_type.unwrap_or_else(|| sniff_mime_type(data));
+        self.buf.extend_from_slice(b"--");
+        self.buf.extend_from_slice(self.boundary.as_bytes());
+        self.buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        self.buf
+            .extend_from_slice(sanitize_quoted_param(name).as_bytes());
+        self.buf.extend_from_slice(b"\"; filename=\"");
+        self.buf
+            .extend_from_slice(sanitize_quoted_param(filename).as_bytes());
+        self.buf.extend_from_slice(b"\"\r\nContent-Type: ");
+        for b in ct.bytes() {
+            if b != b'\r' && b != b'\n' && b != 0 {
+                self.buf.push(b);
+            }
+        }
+        self.buf.extend_from_slice(b"\r\n\r\n");
+        self.buf.extend_from_slice(data);
+        self.buf.extend_from_slice(b"\r\n");
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.buf.extend_from_slice(b"--");
+        self.buf.extend_from_slice(self.boundary.as_bytes());
+        self.buf.extend_from_slice(b"--\r\n");
+        self.buf
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Magic-Byte MIME Content-Type Sniffer
+// ---------------------------------------------------------------------------
+
+pub fn sniff_mime_type(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() {
+        return "application/octet-stream";
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if bytes.starts_with(b"OggS") {
+        return "application/ogg";
+    }
+    if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+        return "audio/mpeg";
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.starts_with(b"\x1F\x8B") {
+        return "application/gzip";
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return "application/zip";
+    }
+    if bytes.starts_with(b"\x28\xB5\x2F\xFD") {
+        return "application/zstd";
+    }
+    if bytes.starts_with(b"\x00asm") {
+        return "application/wasm";
+    }
+    if bytes.starts_with(b"\x7FELF") {
+        return "application/x-elf";
+    }
+    if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
+        return "application/x-tar";
+    }
+
+    let sample = &bytes[..bytes.len().min(512)];
+    if !sample.contains(&0) {
+        if let Ok(s) = core::str::from_utf8(sample) {
+            let trimmed = s.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return "application/json";
+            }
+            if trimmed.starts_with("<!DOCTYPE html")
+                || trimmed.starts_with("<!doctype html")
+                || trimmed.starts_with("<html")
+            {
+                return "text/html; charset=utf-8";
+            }
+            if trimmed.starts_with("<?xml") {
+                return "application/xml";
+            }
+            return "text/plain; charset=utf-8";
+        }
+    }
+
+    "application/octet-stream"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MultipartWriter, extract_boundary, parse_multipart, sniff_mime_type};
+
+    #[test]
+    fn multipart_writer_parser_binary_roundtrip_and_path_sanitization() {
+        let mut writer = MultipartWriter::new("----RattleBoundary7MA4YWxkTrZu0gW").unwrap();
+        writer.add_text_field("model", "alpha-v1");
+        let png_payload = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\r\n--fake-inner\x00\xFF";
+        writer.add_file_part("image", "../../etc/avatar.png", None, png_payload);
+
+        let ct_hdr = writer.content_type_header();
+        let body = writer.finish();
+
+        let boundary = extract_boundary(&ct_hdr).unwrap();
+        let parts = parse_multipart(&body, &boundary).unwrap();
+        assert_eq!(parts.len(), 2);
+
+        assert_eq!(parts[0].name.as_deref(), Some("model"));
+        assert_eq!(parts[0].text().unwrap(), "alpha-v1");
+
+        assert_eq!(parts[1].name.as_deref(), Some("image"));
+        // Directory traversal `../../etc/` stripped to basename `avatar.png`!
+        assert_eq!(parts[1].filename.as_deref(), Some("avatar.png"));
+        assert_eq!(parts[1].content_type.as_deref(), Some("image/png"));
+        assert_eq!(parts[1].data, png_payload);
+    }
+
+    #[test]
+    fn magic_byte_mime_sniffer_identifies_common_formats() {
+        assert_eq!(sniff_mime_type(b"%PDF-1.7\n"), "application/pdf");
+        assert_eq!(sniff_mime_type(b"\x1F\x8B\x08\x00"), "application/gzip");
+        assert_eq!(sniff_mime_type(b"\x00asm\x01\x00\x00\x00"), "application/wasm");
+        assert_eq!(sniff_mime_type(b"  {\"ok\": true}"), "application/json");
+        assert_eq!(sniff_mime_type(b"\x00\x01\x02\xFE"), "application/octet-stream");
+    }
+}

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-multipart: Sans-I/O RFC 7578 multipart/form-data parser, writer, and magic-byte MIME sniffer."""
+
+module(
+    name = "rattle_multipart",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
